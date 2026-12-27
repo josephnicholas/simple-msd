@@ -25,7 +25,7 @@ jobs:
       run: go build -v simple-msd
 
     - name: Test
-      run: go test -v simple-msd/test
+      run: go test -v ./...
 
     - name: Test Download
       run: ./simple-msd --url https://nodejs.org/dist/v21.7.3/node-v21.7.3-linux-x64.tar.xz -k 1048576 -s 23

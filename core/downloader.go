@@ -1,147 +1,192 @@
 package core
 
 import (
+	"context"
+	"errors"
 	"fmt"
-	"github.com/vbauerster/mpb"
-	"github.com/vbauerster/mpb/decor"
 	"io"
-	"log"
 	"net/http"
-	"net/url"
 	"os"
+	"path/filepath"
 	"sync"
 )
 
 type Downloader struct {
-	File              FileDetails
-	ChunkSize         int64
-	NumberOfChunks    int64
-	SingleProgressBar bool
+	File           FileDetails
+	ChunkSize      int64
+	NumberOfChunks int64
 }
 
-func (d *Downloader) Execute() {
-	fileDetails := d.File.GetFileDetails()
-	numberOfChunks := d.calculateConcurrentWorker(fileDetails.Size)
-
-	wg := sync.WaitGroup{}
-	chunks := make([]chan []byte, numberOfChunks)
-	pb := mpb.New(mpb.WithWaitGroup(&wg))
-	bars := &mpb.Bar{}
-
-	if d.SingleProgressBar {
-		host, _ := d.getHostName(-1)
-		bars = d.createProgressBar(host, pb, fileDetails.Size)
-	}
-
-	for i := int64(0); i < numberOfChunks; i++ {
-		chunks[i] = make(chan []byte)
-
-		startByte, endByte, currentChunkSize := d.calculateChunk(i, numberOfChunks, fileDetails)
-		if currentChunkSize <= 0 {
-			continue
-		}
-
-		counter := int(i % fileDetails.Urls.GetSize())
-		host, fileUrl := d.getHostName(counter)
-		if !d.SingleProgressBar {
-			bars = d.createProgressBar(host, pb, currentChunkSize)
-		}
-
-		wg.Add(1)
-		go d.DownloadWorker(fileUrl, startByte, endByte, &wg, bars, &chunks[i])
-	}
-
-	go func() {
-		wg.Wait()
-		for i := range chunks {
-			close(chunks[i])
-		}
-	}()
-
-	const flag = os.O_CREATE | os.O_WRONLY | os.O_APPEND
-	WriteToFile(flag, fileDetails.Name, chunks)
+type Progress struct {
+	Chunk, Chunks int64
+	Host          string
+	Size, Delta   int64
 }
 
-func (d *Downloader) getHostName(counter int) (string, string) {
-	fileUrl, _ := d.File.Urls.GetFirstUrl()
-	if counter >= 0 {
-		fileUrl = d.File.Urls.GetUrls()[counter]
+// Download saves the file at destination after all chunks have been verified.
+// Calls to report, if supplied, may overlap.
+func (d Downloader) Download(ctx context.Context, destination string, report func(Progress)) error {
+	if d.ChunkSize <= 0 || d.NumberOfChunks <= 0 {
+		return errors.New("chunk size and count must be positive")
+	}
+	if len(d.File.sources) == 0 || d.File.Size < 0 {
+		return errors.New("missing valid file details")
 	}
 
-	parsedUrl, err := url.Parse(fileUrl)
+	output, err := os.CreateTemp(filepath.Dir(destination), ".simple-msd-*")
 	if err != nil {
-		log.Fatal(err)
+		return fmt.Errorf("create temporary download: %w", err)
+	}
+	defer os.Remove(output.Name())
+	defer output.Close()
+
+	if err := d.transfer(ctx, output, report); err != nil {
+		return err
+	}
+	if err := output.Close(); err != nil {
+		return fmt.Errorf("close download: %w", err)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := os.Rename(output.Name(), destination); err != nil {
+		return fmt.Errorf("save download: %w", err)
+	}
+	return nil
+}
+
+func (d Downloader) transfer(ctx context.Context, output io.WriterAt, report func(Progress)) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	var mirrors []source
+	for _, mirror := range d.File.sources {
+		if mirror.ranged {
+			mirrors = append(mirrors, mirror)
+		}
+	}
+	count := max(1, min(d.NumberOfChunks, d.File.Size/d.ChunkSize))
+	if len(mirrors) == 0 || count == 1 {
+		count, mirrors = 1, d.File.sources[:1]
 	}
 
-	return parsedUrl.Host, fileUrl
+	var wg sync.WaitGroup
+	var failOnce sync.Once
+	var transferErr error
+	var offset int64
+	for i := int64(0); i < count; i++ {
+		if ctx.Err() != nil {
+			break
+		}
+		size := d.File.Size / count
+		if i < d.File.Size%count {
+			size++
+		}
+		start := offset
+		offset += size
+		mirror := mirrors[i%int64(len(mirrors))]
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			update := func(delta int64) {
+				if report != nil {
+					report(Progress{Chunk: i + 1, Chunks: count, Host: mirror.host, Size: size, Delta: delta})
+				}
+			}
+			if err := fetchChunk(ctx, output, mirror, start, size, d.File.Size, count > 1, update); err != nil {
+				failOnce.Do(func() {
+					transferErr = fmt.Errorf("chunk %d/%d from %s: %w", i+1, count, mirror.host, err)
+					cancel()
+				})
+			}
+		}()
+	}
+	wg.Wait()
+	if transferErr != nil {
+		return transferErr
+	}
+	return ctx.Err()
 }
 
-func (d *Downloader) calculateChunk(i int64, numberOfChunks int64, fileDetails *FileDetails) (int64, int64, int64) {
-	startByte := i * d.ChunkSize
-	endByte := startByte + d.ChunkSize - 1
-	if i+1 == numberOfChunks || endByte > fileDetails.Size-1 {
-		endByte = fileDetails.Size - 1
+func fetchChunk(ctx context.Context, output io.WriterAt, mirror source, start, size, total int64, ranged bool, update func(int64)) error {
+	var err error
+	var reported int64
+	for attempt := 0; attempt < 3 && ctx.Err() == nil; attempt++ {
+		writer := progressWriter{
+			Writer: io.NewOffsetWriter(output, start),
+			update: func(written int64) {
+				// Retries overwrite this chunk; only count new bytes.
+				if written > reported {
+					update(written - reported)
+					reported = written
+				}
+			},
+			limit: max(0, size-1),
+		}
+		err = copyChunk(ctx, mirror.url, start, size, total, ranged, &writer)
+		if err == nil {
+			if reported < size {
+				update(size - reported)
+			}
+			return nil
+		}
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return err
+}
+
+func copyChunk(ctx context.Context, sourceURL string, start, size, total int64, ranged bool, dst io.Writer) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, sourceURL, nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Accept-Encoding", "identity")
+	end := start + size - 1
+	if ranged {
+		req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, end))
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+
+	if ranged {
+		if resp.StatusCode != http.StatusPartialContent {
+			return fmt.Errorf("expected HTTP 206 for a range request, got HTTP %d", resp.StatusCode)
+		}
+		want := fmt.Sprintf("bytes %d-%d/%d", start, end, total)
+		if got := resp.Header.Get("Content-Range"); got != want {
+			return fmt.Errorf("expected Content-Range %q, got %q", want, got)
+		}
+	} else if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("expected HTTP 200, got HTTP %d", resp.StatusCode)
 	}
 
-	currentChunkSize := endByte - startByte + 1
-	return startByte, endByte, currentChunkSize
-}
-
-func (d *Downloader) createProgressBar(host string, pb *mpb.Progress, barSize int64) *mpb.Bar {
-	bars := pb.AddBar(barSize,
-		mpb.PrependDecorators(
-			decor.CountersKibiByte("% .2f / % .2f"),
-			decor.Name(fmt.Sprintf(" [%s]", host)),
-		),
-		mpb.AppendDecorators(
-			decor.EwmaETA(decor.ET_STYLE_MMSS, float64(d.ChunkSize)/2048),
-			decor.Name(" ] "),
-			decor.AverageSpeed(decor.UnitKiB, "% .2f"),
-		),
-	)
-
-	return bars
-}
-
-func (d *Downloader) DownloadWorker(fileUrl string, startByte int64, endByte int64, wg *sync.WaitGroup, bar *mpb.Bar, chunk *chan []byte) {
-	defer wg.Done()
-
-	maxRetry := 3
-	for i := 0; i < maxRetry; i++ {
-		req, err := http.NewRequest("GET", fileUrl, nil)
+	if n, err := io.CopyN(dst, resp.Body, size); err != nil {
+		return fmt.Errorf("copy response (%d of %d bytes): %w", n, size, err)
+	}
+	var extra [1]byte
+	if _, err := io.ReadFull(resp.Body, extra[:]); err != io.EOF {
 		if err != nil {
-			log.Fatalf("Failed to create request: %v", err)
+			return fmt.Errorf("finish response: %w", err)
 		}
-
-		req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", startByte, endByte))
-		resp, err := http.DefaultClient.Do(req)
-		if err != nil {
-			log.Fatalf("Failed to do response: %v", err)
-		}
-		defer resp.Body.Close()
-
-		reader := resp.Body
-		if bar != nil {
-			reader = bar.ProxyReader(resp.Body)
-		}
-
-		data, err := io.ReadAll(reader)
-		if err != nil {
-			log.Printf("Failed to read response body: %v", err)
-			continue
-		}
-
-		*chunk <- data
-		return
+		return fmt.Errorf("response exceeded %d bytes", size)
 	}
+	return nil
 }
 
-func (d *Downloader) calculateConcurrentWorker(fileSize int64) int64 {
-	if d.NumberOfChunks != 0 {
-		return d.NumberOfChunks
-	} else if fileSize < d.ChunkSize {
-		return 1
-	}
+type progressWriter struct {
+	io.Writer
+	written, limit int64
+	update         func(int64)
+}
 
-	return d.File.Size / d.ChunkSize
+func (w *progressWriter) Write(p []byte) (int, error) {
+	n, err := w.Writer.Write(p)
+	w.written += int64(n)
+	w.update(min(w.written, w.limit))
+	return n, err
 }
