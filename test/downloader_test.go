@@ -42,6 +42,39 @@ func TestDownloadSplitsAcrossMirrors(t *testing.T) {
 	}
 }
 
+func TestDownloadRetriesFailedChunkOnAnotherMirror(t *testing.T) {
+	const content = "abcdefghijkl"
+	var failedRequests, workingRequests atomic.Int64
+	failed := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Accept-Ranges", "bytes")
+		if r.Method == http.MethodHead {
+			w.Header().Set("Content-Length", fmt.Sprint(len(content)))
+			return
+		}
+		failedRequests.Add(1)
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	t.Cleanup(failed.Close)
+	working := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Accept-Ranges", "bytes")
+		if r.Method == http.MethodGet {
+			workingRequests.Add(1)
+		}
+		http.ServeContent(w, r, "file.bin", noModTime, strings.NewReader(content))
+	}))
+	t.Cleanup(working.Close)
+
+	d := newDownloader(t, 3, 2, failed.URL+"/file.bin", working.URL+"/file.bin")
+	dst := filepath.Join(t.TempDir(), d.File.Name)
+	if err := d.Download(context.Background(), dst, nil); err != nil {
+		t.Fatal(err)
+	}
+	checkFile(t, dst, content)
+	if failedRequests.Load() != 1 || workingRequests.Load() != 2 {
+		t.Errorf("requests: failed mirror = %d, working mirror = %d; want 1 and 2", failedRequests.Load(), workingRequests.Load())
+	}
+}
+
 func TestDownloadWithoutRanges(t *testing.T) {
 	for _, content := range []string{"contents", ""} {
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

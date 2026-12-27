@@ -67,7 +67,7 @@ func (d Downloader) transfer(ctx context.Context, output io.WriterAt, report fun
 	}
 	count := max(1, min(d.NumberOfChunks, d.File.Size/d.ChunkSize))
 	if len(mirrors) == 0 || count == 1 {
-		count, mirrors = 1, d.File.sources[:1]
+		count, mirrors = 1, d.File.sources
 	}
 
 	var wg sync.WaitGroup
@@ -84,18 +84,18 @@ func (d Downloader) transfer(ctx context.Context, output io.WriterAt, report fun
 		}
 		start := offset
 		offset += size
-		mirror := mirrors[i%int64(len(mirrors))]
+		firstMirror := int(i % int64(len(mirrors)))
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			update := func(delta int64) {
+			update := func(host string, delta int64) {
 				if report != nil {
-					report(Progress{Chunk: i + 1, Chunks: count, Host: mirror.host, Size: size, Delta: delta})
+					report(Progress{Chunk: i + 1, Chunks: count, Host: host, Size: size, Delta: delta})
 				}
 			}
-			if err := fetchChunk(ctx, output, mirror, start, size, d.File.Size, count > 1, update); err != nil {
+			if err := fetchChunk(ctx, output, mirrors, firstMirror, start, size, d.File.Size, count > 1, update); err != nil {
 				failOnce.Do(func() {
-					transferErr = fmt.Errorf("chunk %d/%d from %s: %w", i+1, count, mirror.host, err)
+					transferErr = fmt.Errorf("chunk %d/%d: %w", i+1, count, err)
 					cancel()
 				})
 			}
@@ -108,16 +108,18 @@ func (d Downloader) transfer(ctx context.Context, output io.WriterAt, report fun
 	return ctx.Err()
 }
 
-func fetchChunk(ctx context.Context, output io.WriterAt, mirror source, start, size, total int64, ranged bool, update func(int64)) error {
+func fetchChunk(ctx context.Context, output io.WriterAt, mirrors []source, firstMirror int, start, size, total int64, ranged bool, update func(string, int64)) error {
 	var err error
 	var reported int64
-	for attempt := 0; attempt < 3 && ctx.Err() == nil; attempt++ {
+	attempts := 3 * len(mirrors)
+	for attempt := 0; attempt < attempts && ctx.Err() == nil; attempt++ {
+		mirror := mirrors[(firstMirror+attempt)%len(mirrors)]
 		writer := progressWriter{
 			Writer: io.NewOffsetWriter(output, start),
 			update: func(written int64) {
 				// Retries overwrite this chunk; only count new bytes.
 				if written > reported {
-					update(written - reported)
+					update(mirror.host, written-reported)
 					reported = written
 				}
 			},
@@ -126,9 +128,12 @@ func fetchChunk(ctx context.Context, output io.WriterAt, mirror source, start, s
 		err = copyChunk(ctx, mirror.url, start, size, total, ranged, &writer)
 		if err == nil {
 			if reported < size {
-				update(size - reported)
+				update(mirror.host, size-reported)
 			}
 			return nil
+		}
+		if attempt == attempts-1 {
+			err = fmt.Errorf("all %d attempts failed (last source %s): %w", attempts, mirror.host, err)
 		}
 	}
 	if ctx.Err() != nil {

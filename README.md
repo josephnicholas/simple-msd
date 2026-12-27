@@ -31,3 +31,10 @@ downloads do not leave a partial destination file.
 
 Run `go test ./...`. The `core` package probes sources and transfers chunks
 without writing terminal output. The CLI handles flags, progress, and messages.
+
+## Releases
+
+Push a version tag such as `v1.0.0` to run the release workflow. It runs the
+test suite, builds Linux (amd64, arm64), macOS (amd64, arm64), and Windows
+(amd64) archives, and publishes them with a `SHA256SUMS` file on the matching
+GitHub release.
